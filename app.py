@@ -4,6 +4,10 @@ Same recompute logic (time-weighted, components capped at 100%) so numbers match
 Run:  pip install -r requirements.txt   then   streamlit run app.py
 """
 import json
+import os
+import smtplib
+from datetime import datetime
+from email.message import EmailMessage
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -31,6 +35,34 @@ def load():
 def band_of(oee):
     o = oee * 100
     return ">=80" if o >= 80 else "50-80" if o >= 50 else "30-50" if o >= 30 else "<30"
+
+
+def alert_key(machine: str, as_of: str, threshold: float) -> str:
+    """Unique key for a machine/threshold/view combination."""
+    return f"{machine}|{as_of}|{float(threshold):.1f}"
+
+
+def breached_machines(oee_by_machine: dict, threshold: float) -> list:
+    """Return (machine, OEE%) pairs strictly below threshold, worst first."""
+    return sorted(((m, o) for m, o in oee_by_machine.items() if o < threshold),
+                  key=lambda pair: pair[1])
+
+
+def send_alert_email(host, port, username, password, sender, recipients,
+                     subject, body, use_tls=True):
+    """Send a plain-text alert email using only the standard library."""
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = sender
+    msg["To"] = ", ".join(recipients)
+    msg.set_content(body)
+    smtp_cls = smtplib.SMTP_SSL if port == 465 else smtplib.SMTP
+    with smtp_cls(host, int(port), timeout=20) as smtp:
+        if use_tls and port != 465:
+            smtp.starttls()
+        if username:
+            smtp.login(username, password)
+        smtp.send_message(msg)
 
 
 def aggregate(f: pd.DataFrame) -> dict:
@@ -83,6 +115,31 @@ band_sel = st.sidebar.multiselect("OEE band", BAND_ORDER, default=BAND_ORDER,
                                   format_func=lambda b: BAND_LABEL[b])
 
 st.sidebar.caption("World-class OEE ≈ 85% · typical discrete ≈ 60%")
+
+st.sidebar.header("Alerts")
+alert_threshold = st.sidebar.number_input(
+    "OEE alert threshold (%)", min_value=0.0, max_value=100.0,
+    value=float(os.environ.get("OEE_ALERT_THRESHOLD", "50")), step=1.0,
+    help="Email an alert when a machine's OEE falls below this value.",
+    key="alert_threshold")
+with st.sidebar.expander("Email settings (SMTP)"):
+    smtp_host = st.text_input("SMTP host", value=os.environ.get("OEE_SMTP_HOST", ""),
+                              key="smtp_host")
+    smtp_port = st.number_input("SMTP port", min_value=1, max_value=65535,
+                                value=int(os.environ.get("OEE_SMTP_PORT", "587")),
+                                key="smtp_port")
+    smtp_user = st.text_input("SMTP username", value=os.environ.get("OEE_SMTP_USER", ""),
+                              key="smtp_user")
+    smtp_pass = st.text_input("SMTP password", value=os.environ.get("OEE_SMTP_PASSWORD", ""),
+                              type="password", key="smtp_password")
+    alert_from = st.text_input("From address", value=os.environ.get("OEE_ALERT_FROM", ""),
+                               key="alert_from")
+    alert_to = st.text_input("Recipients (comma-separated)",
+                             value=os.environ.get("OEE_ALERT_TO", ""), key="alert_to")
+    smtp_tls = st.checkbox("Use STARTTLS", value=True, key="smtp_tls")
+
+st.session_state.setdefault("alert_history", [])
+st.session_state.setdefault("alert_state", {})
 
 # ---------------- APPLY FILTERS ----------------
 mask = (df["date"].dt.date >= d_from) & (df["date"].dt.date <= d_to)
@@ -240,6 +297,87 @@ st.dataframe(show, use_container_width=True, height=360,
 
 st.download_button("⭳ Export current view (CSV)", show.to_csv(index=False).encode(),
                    file_name="oee_current_view.csv", mime="text/csv")
+
+# ---------------- ALERTS ----------------
+st.subheader("🚨 OEE alerts")
+recipients = [r.strip() for r in alert_to.split(",") if r.strip()]
+email_ready = bool(smtp_host and alert_from and recipients)
+latest_day = view["date"].max().date().isoformat()
+oee_by_machine = dict(zip(mt["Machine"], mt["OEE"]))
+breaches = breached_machines(oee_by_machine, alert_threshold)
+alert_history = st.session_state["alert_history"]
+alert_state = st.session_state["alert_state"]
+
+
+def record_alerts(events, status):
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    state = ("email_sent" if status == "Email sent" else
+             "email_failed" if status.startswith("Email failed") else "logged")
+    for machine, oee in events:
+        alert_history.append({"Time": stamp, "Machine": machine,
+                              "OEE %": round(oee, 1),
+                              "Threshold %": round(alert_threshold, 1),
+                              "Status": status})
+        alert_state[alert_key(machine, latest_day, alert_threshold)] = state
+
+
+def send_events(events):
+    body_lines = [
+        f"OEE alert: {len(events)} machine(s) below the {alert_threshold:.1f}% threshold",
+        "",
+        *[f"- {machine}: {oee:.1f}% OEE" for machine, oee in events],
+        "",
+        f"View: {d_from} to {d_to} · shift: {shift_sel} · as of {latest_day}",
+        "Open the OEE dashboard for details.",
+    ]
+    send_alert_email(smtp_host, smtp_port, smtp_user, smtp_pass, alert_from,
+                     recipients,
+                     f"OEE alert: {len(events)} machine(s) below threshold",
+                     "\n".join(body_lines), use_tls=smtp_tls)
+    record_alerts(events, "Email sent")
+
+
+with st.expander("Configure Alerts", expanded=True):
+    if breaches:
+        st.warning("Below threshold: " +
+                   " · ".join(f"**{machine}** {oee:.1f}%" for machine, oee in breaches))
+    else:
+        st.success(f"No machines below the {alert_threshold:.0f}% threshold.")
+    if not email_ready:
+        st.caption("Add an SMTP host, sender and recipient under **Alerts → Email settings** "
+                   "in the sidebar to send email notifications.")
+    auto_alert = st.checkbox("Send automatically when a new breach is detected",
+                             value=True, key="auto_alerts")
+    if auto_alert:
+        if email_ready:
+            pending = [(machine, oee) for machine, oee in breaches
+                       if alert_state.get(alert_key(machine, latest_day, alert_threshold))
+                       not in ("email_sent", "email_failed")]
+            if pending:
+                try:
+                    send_events(pending)
+                except Exception as exc:
+                    record_alerts(pending, f"Email failed: {type(exc).__name__}")
+        else:
+            new_breaches = [(machine, oee) for machine, oee in breaches
+                            if alert_key(machine, latest_day, alert_threshold)
+                            not in alert_state]
+            record_alerts(new_breaches, "Email not configured")
+    if st.button("Send alert email now", type="primary",
+                 disabled=not (breaches and email_ready), key="send_alert_email"):
+        try:
+            send_events(breaches)
+            st.success(f"Alert email sent to {', '.join(recipients)}.")
+        except Exception as exc:
+            record_alerts(breaches, f"Email failed: {type(exc).__name__}")
+            st.error(f"Could not send alert email: {exc}")
+
+st.markdown("**Alert history**")
+if alert_history:
+    st.dataframe(pd.DataFrame(alert_history[::-1]), use_container_width=True,
+                 height=240, hide_index=True)
+else:
+    st.caption("No alerts recorded yet for this session.")
 
 st.subheader("🔎 Machine drill-down")
 drill = st.selectbox("Pick a machine", ["—"] + mt["Machine"].tolist())
