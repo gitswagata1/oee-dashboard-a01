@@ -10,6 +10,7 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
+from csv_import import load_uploaded_csv
 
 HERE = Path(__file__).parent
 st.set_page_config(page_title="OEE Dashboard — Cell A01", layout="wide", page_icon="🏭")
@@ -60,7 +61,19 @@ def machine_table(f: pd.DataFrame, cal_days: int) -> pd.DataFrame:
     return pd.DataFrame(rows).sort_values("OEE").reset_index(drop=True)
 
 
-df, META = load()
+uploaded = st.sidebar.file_uploader(
+    "Production CSV (optional)", type=["csv"],
+    help="UTF-8 comma-separated production rows. See README for required columns.",
+)
+if uploaded is None:
+    df, META = load()
+else:
+    try:
+        df, META = load_uploaded_csv(uploaded.getvalue())
+    except ValueError as exc:
+        st.sidebar.error(str(exc))
+        st.stop()
+    st.sidebar.caption("Using uploaded data. Remove the file to restore the bundled example.")
 MTH = META.get("method", {})
 wc, typ = MTH.get("world_class", 85), MTH.get("typical", 60)
 
@@ -105,12 +118,22 @@ else:
 cal_days = (pd.Timestamp(d_to) - pd.Timestamp(d_from)).days + 1
 
 # ---------------- HEADER ----------------
-st.title("Cell A01 — OEE & Loss Attribution")
+st.title(("Uploaded production data" if uploaded is not None else "Cell A01") +
+         " — OEE & Loss Attribution")
 st.caption(f"{META['period_start']} → {META['period_end']} · {META['period_days']} calendar days · "
            f"{META['connected']} machines · {META['n_raw']:,} records · **{len(view):,} in current view**")
 
 with st.expander("📌 Assumptions & methodology (every number traces here)", expanded=False):
-    st.markdown(f"""
+    if uploaded is not None:
+        st.markdown("""
+Uploaded rows are treated as pre-aggregated production runs. Durations and losses
+are supplied in minutes. OEE is Availability × Performance × Quality, with each
+component capped at 100%. Quality uses OK / Total. Rows marked valid=0 are excluded.
+No historian-specific corrections or benchmark findings from the bundled example
+are applied to this upload. Verify the definitions and reconciliation with your source.
+""")
+    if uploaded is None:
+        st.markdown(f"""
 - **Standard:** OEE per Nakajima / SEMI-E10 — **OEE = Availability × Performance × Quality**, each component capped at 100%, aggregated **time-weighted** (not an average of row percentages). Benchmarks: world-class ≥ {wc}%, typical discrete ≈ {typ}%.
 - **Data shape:** pre-aggregated MES/SCADA production-run report — one row per machine × shift × part-run. Durations given as minute columns; no machine-state column, so losses arrive pre-bucketed.
 - **Availability** = Run ÷ Planned; Run = MACHINE_SHIFT_TIME − availability-loss. MACHINE_SHIFT_TIME verified to sit ~51 min below the clock window → already net of breaks/planned stops.
@@ -140,8 +163,11 @@ k = st.columns(6)
 k[0].metric("Overall OEE", f"{oee_pct:.1f}%", bench, delta_color="off",
             help="Full OEE incl. First-Pass Yield. Nakajima/SEMI-E10; components capped at 100%, time-weighted.")
 k[1].metric("Availability", f"{agg['A']*100:.1f}%", f"{agg['AL']:,.0f} loss min", delta_color="off")
-k[2].metric("Performance", f"{agg['Pe']*100:.1f}%", f"{MTH.get('pct_runs_over_standard','?')}% beat std cycle", delta_color="off",
-            help=f"Capped at 100%. Uncapped would read {MTH.get('performance_uncapped_pct','?')}% — the standard cycle time appears loose.")
+if uploaded is None:
+    k[2].metric("Performance", f"{agg['Pe']*100:.1f}%", f"{MTH.get('pct_runs_over_standard','?')}% beat std cycle", delta_color="off",
+                help=f"Capped at 100%. Uncapped would read {MTH.get('performance_uncapped_pct','?')}% — the standard cycle time appears loose.")
+else:
+    k[2].metric("Performance", f"{agg['Pe']*100:.1f}%", help="Ideal time / run time, capped at 100%.")
 k[3].metric("Quality (FPY)", f"{agg['Q']*100:.2f}%", f"{agg['T']-agg['OK']:,.0f} non-first-pass parts", delta_color="off",
             help="First-Pass Yield = OK ÷ Total; OK excludes rework (rework counts as a first-pass loss).")
 k[4].metric("TEEP", f"{teep*100:.1f}%", f"Util {util_ratio*100:.1f}% · capacity ceiling", delta_color="off")

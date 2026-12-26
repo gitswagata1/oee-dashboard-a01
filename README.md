@@ -110,7 +110,22 @@ docker run -p 8501:8501 oee-dashboard
 
 ## Data Format
 
-The dashboard reads from `rows_clean.csv`. Expected columns:
+The dashboard defaults to `rows_clean.csv`. Use the sidebar **Production CSV
+(optional)** uploader to replace it for the current session. Remove the file
+to return to the bundled example. The upload is processed in memory and is
+not written to the repository.
+
+Uploads must be UTF-8 comma-separated CSV files, at most 20 MiB, with a header.
+Required columns are `date` (YYYY-MM-DD), `shift`, `machine`, `mtype`,
+`hour` (0–23), `planned`, `run`, `ideal`, `aloss`, `ploss`, `qloss`,
+`total`, `ok`, and `valid` (0 or 1). Durations are in minutes. Counts must
+be non-negative whole numbers. Valid rows require planned > 0, run <= planned,
+and ok <= total. Rows marked valid=0 are excluded from uploaded metrics.
+Extra columns are ignored. Invalid files show an error without replacing the
+bundled data. Uploaded data does not inherit the example's historian corrections
+or findings.
+
+Expected columns:
 
 | Column | Type | Description |
 |--------|------|-------------|
@@ -131,7 +146,8 @@ The dashboard reads from `rows_clean.csv`. Expected columns:
 ## Roadmap
 
 - [ ] **Shift-wise OEE comparison** — Compare day, evening, and night shifts
-- [ ] **CSV/Excel import** — Upload data through the UI
+- [x] **CSV import** — Upload pre-aggregated data through the UI
+- [ ] **Excel import** — Upload spreadsheets through the UI
 - [ ] **Email alerts** — Notify when OEE drops below threshold
 - [ ] **Historical trends** — Week-over-week and month-over-month views
 - [ ] **PDF report export** — Generate shift-end OEE reports
